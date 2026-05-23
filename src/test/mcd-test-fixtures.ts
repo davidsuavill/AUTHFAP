@@ -52,7 +52,9 @@ export const TEST_DEFAULT_ROUTES: Routes = {
   passwordlessVerify: "/auth/passwordless/verify",
   passkeySignupChallenge: "/auth/passkey/signup-challenge",
   passkeyLoginChallenge: "/auth/passkey/login-challenge",
-  passkeyVerify: "/auth/passkey/verify"
+  passkeyVerify: "/auth/passkey/verify",
+  passkeyEnrollmentChallenge: "/auth/passkey/enrollment-challenge",
+  passkeyEnrollVerify: "/auth/passkey/enroll-verify"
 };
 
 /**
