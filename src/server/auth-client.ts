@@ -1,4 +1,4 @@
-import { NextResponse, type NextRequest } from "next/server.js";
+import { NextRequest, NextResponse } from "next/server.js";
 import { RequestCookies, ResponseCookies } from "@edge-runtime/cookies";
 import * as jose from "jose";
 import * as oauth from "oauth4webapi";
@@ -4323,43 +4323,53 @@ export class AuthClient {
     try {
       const body = await parseJsonBody(req);
       const bodyRecord = body as Record<string, any>;
-      const options: PasskeyEnrollmentChallengeOptions = {};
+      const upstreamBody: Record<string, unknown> = { type: "passkey" };
       if (typeof bodyRecord.connection === "string")
-        options.connection = bodyRecord.connection;
-      if (typeof bodyRecord.identity === "string")
-        options.identity = bodyRecord.identity;
-      const challenge = await this.passkeyEnrollmentChallenge(
-        req.cookies,
-        options
+        upstreamBody.connection = bodyRecord.connection;
+      if (typeof bodyRecord.userIdentityId === "string")
+        upstreamBody.identity_user_id = bodyRecord.userIdentityId;
+
+      const syntheticReq = new NextRequest(
+        new URL("/me/v1/authentication-methods", `https://${req.nextUrl.host}`),
+        {
+          method: "POST",
+          headers: req.headers,
+          body: JSON.stringify(upstreamBody)
+        }
       );
-      return NextResponse.json(challenge);
-    } catch (e) {
-      if (e instanceof PasskeyEnrollmentChallengeError) {
-        if (e.error === "not_authenticated" || e.error === "token_error") {
-          return NextResponse.json(
-            { error: e.error, error_description: e.message },
-            { status: 401 }
-          );
-        }
-        if (e.error === "unexpected_error") {
-          return NextResponse.json(
-            {
-              error: "server_error",
-              error_description: "Internal server error"
-            },
-            { status: 500 }
-          );
-        }
-        return NextResponse.json(e.toJSON(), { status: 400 });
-      }
-      if (e instanceof SdkError) {
+      const proxyRes = await this.#handleProxy(syntheticReq, {
+        proxyPath: "/me",
+        targetBaseUrl: `${this.issuer}me/v1`,
+        audience: `${this.issuer}me/`,
+        scope: "create:me:authentication_methods",
+        forceTokenRefresh: true
+      });
+
+      if (!proxyRes.ok) return proxyRes;
+
+      const locationHeader = proxyRes.headers.get("Location") ?? "";
+      const authenticationMethodId = locationHeader.split("/").pop() ?? "";
+      if (!authenticationMethodId) {
         return NextResponse.json(
-          { error: e.code, error_description: e.message },
-          { status: 400 }
+          {
+            error: "missing_authentication_method_id",
+            error_description: "No authentication method ID in Location header."
+          },
+          { status: 500 }
         );
       }
+      const result = await proxyRes.json();
+      return NextResponse.json({
+        authenticationMethodId,
+        authSession: result.auth_session,
+        authnParamsPublicKey: result.authn_params_public_key
+      });
+    } catch (e: any) {
       return NextResponse.json(
-        { error: "server_error", error_description: "Internal server error" },
+        {
+          error: "server_error",
+          error_description: e?.message ?? "Internal server error"
+        },
         { status: 500 }
       );
     }
@@ -4389,181 +4399,153 @@ export class AuthClient {
           { status: 400 }
         );
       }
-      const options: PasskeyEnrollVerifyOptions = {
-        authenticationMethodId,
-        authSession,
-        authResponse: bodyRecord.authResponse
-      };
-      const result = await this.passkeyEnrollVerify(options, req.cookies);
-      return NextResponse.json(result);
-    } catch (e) {
-      if (e instanceof PasskeyEnrollVerifyError) {
-        if (e.error === "not_authenticated" || e.error === "token_error") {
-          return NextResponse.json(
-            { error: e.error, error_description: e.message },
-            { status: 401 }
-          );
+
+      const syntheticReq = new NextRequest(
+        new URL(
+          `/me/v1/authentication-methods/${authenticationMethodId}/verify`,
+          `https://${req.nextUrl.host}`
+        ),
+        {
+          method: "POST",
+          headers: req.headers,
+          body: JSON.stringify({
+            auth_session: authSession,
+            authn_response: bodyRecord.authResponse
+          })
         }
-        if (e.error === "unexpected_error") {
-          return NextResponse.json(
-            {
-              error: "server_error",
-              error_description: "Internal server error"
-            },
-            { status: 500 }
-          );
-        }
-        return NextResponse.json(e.toJSON(), { status: 400 });
-      }
-      if (e instanceof SdkError) {
-        return NextResponse.json(
-          { error: e.code, error_description: e.message },
-          { status: 400 }
-        );
-      }
+      );
+      return await this.#handleProxy(syntheticReq, {
+        proxyPath: "/me",
+        targetBaseUrl: `${this.issuer}me/v1`,
+        audience: `${this.issuer}me/`,
+        scope: "create:me:authentication_methods",
+        forceTokenRefresh: true
+      });
+    } catch (e: any) {
       return NextResponse.json(
-        { error: "server_error", error_description: "Internal server error" },
+        {
+          error: "server_error",
+          error_description: e?.message ?? "Internal server error"
+        },
         { status: 500 }
       );
     }
   }
 
   // ---------------------------------------------------------------------------
-  // Passkey enrollment core methods (MyAccount)
+  // Passkey enrollment core methods (MyAccount) — called from ServerPasskeyClient
   // ---------------------------------------------------------------------------
 
   async passkeyEnrollmentChallenge(
     reqCookies: RequestCookies,
     options?: PasskeyEnrollmentChallengeOptions
   ): Promise<PasskeyEnrollmentChallengeResponse> {
-    const { error: sessionError, session } =
-      await this.getSessionWithDomainCheck(reqCookies);
-    if (sessionError || !session) {
-      throw new PasskeyEnrollmentChallengeError(
-        "not_authenticated",
-        sessionError?.message ?? "The user does not have an active session."
-      );
-    }
-    const [tokenSetError, tokenSetResponse] = await this.getTokenSet(session, {
-      audience: `${this.issuer}me/`,
-      scope: "create:authentication_methods"
-    });
-    if (tokenSetError) {
-      throw new PasskeyEnrollmentChallengeError(
-        "token_error",
-        "Failed to retrieve MyAccount access token."
-      );
-    }
-    const { tokenSet } = tokenSetResponse;
-    const url = new URL(
-      "/me/v1/authentication-methods",
-      this.issuer
-    ).toString();
-    const httpOptions = this.httpOptions();
-    httpOptions.headers.set("Content-Type", "application/json");
-    httpOptions.headers.set("Authorization", `Bearer ${tokenSet.accessToken}`);
-    const body: Record<string, unknown> = { type: "passkey" };
-    if (options?.connection) body.connection = options.connection;
-    if (options?.identity) body.identity = options.identity;
-    try {
-      const response = await this.fetch(url, {
+    const upstreamBody: Record<string, unknown> = { type: "passkey" };
+    if (options?.connection) upstreamBody.connection = options.connection;
+    if (options?.userIdentityId)
+      upstreamBody.identity_user_id = options.userIdentityId;
+
+    const syntheticReq = new NextRequest(
+      new URL("/me/v1/authentication-methods", this.issuer),
+      {
         method: "POST",
-        body: JSON.stringify(body),
-        ...httpOptions
-      });
-      if (!response.ok) {
-        const errorBody = await response.json().catch(() => ({
-          error: "unknown_error",
-          error_description: "Failed to get passkey enrollment challenge"
-        }));
+        headers: {
+          cookie: reqCookies.toString(),
+          "content-type": "application/json"
+        },
+        body: JSON.stringify(upstreamBody)
+      }
+    );
+    const proxyRes = await this.#handleProxy(syntheticReq, {
+      proxyPath: "/me",
+      targetBaseUrl: `${this.issuer}me/v1`,
+      audience: `${this.issuer}me/`,
+      scope: "create:me:authentication_methods",
+      forceTokenRefresh: true
+    });
+
+    if (!proxyRes.ok) {
+      if (proxyRes.status === 401) {
         throw new PasskeyEnrollmentChallengeError(
-          errorBody.error || "unknown_error",
-          errorBody.error_description ||
-            "Failed to get passkey enrollment challenge",
-          errorBody.error ? errorBody : undefined
+          "not_authenticated",
+          (await proxyRes.text()) || "The user does not have an active session."
         );
       }
-      const locationHeader = response.headers.get("Location") ?? "";
-      const authenticationMethodId = locationHeader.split("/").pop() ?? "";
-      if (!authenticationMethodId) {
-        throw new PasskeyEnrollmentChallengeError(
-          "missing_authentication_method_id",
-          "No authentication method ID in Location header."
-        );
-      }
-      const result = await response.json();
-      return {
-        authenticationMethodId,
-        authSession: result.auth_session,
-        authnParamsPublicKey: result.authn_params_public_key
-      };
-    } catch (e) {
-      if (e instanceof PasskeyEnrollmentChallengeError) throw e;
+      const errorBody = await proxyRes.json().catch(() => ({
+        error: "unknown_error",
+        error_description: "Failed to get passkey enrollment challenge"
+      }));
       throw new PasskeyEnrollmentChallengeError(
-        "unexpected_error",
-        "Unexpected error during passkey enrollment challenge."
+        errorBody.error || "unknown_error",
+        errorBody.error_description ||
+          "Failed to get passkey enrollment challenge",
+        errorBody.error ? errorBody : undefined
       );
     }
+
+    const locationHeader = proxyRes.headers.get("Location") ?? "";
+    const authenticationMethodId = locationHeader.split("/").pop() ?? "";
+    if (!authenticationMethodId) {
+      throw new PasskeyEnrollmentChallengeError(
+        "missing_authentication_method_id",
+        "No authentication method ID in Location header."
+      );
+    }
+    const result = await proxyRes.json();
+    return {
+      authenticationMethodId,
+      authSession: result.auth_session,
+      authnParamsPublicKey: result.authn_params_public_key
+    };
   }
 
   async passkeyEnrollVerify(
     options: PasskeyEnrollVerifyOptions,
     reqCookies: RequestCookies
   ): Promise<PasskeyAuthenticationMethod> {
-    const { error: sessionError, session } =
-      await this.getSessionWithDomainCheck(reqCookies);
-    if (sessionError || !session) {
-      throw new PasskeyEnrollVerifyError(
-        "not_authenticated",
-        sessionError?.message ?? "The user does not have an active session."
-      );
-    }
-    const [tokenSetError, tokenSetResponse] = await this.getTokenSet(session, {
-      audience: `${this.issuer}me/`,
-      scope: "create:authentication_methods"
-    });
-    if (tokenSetError) {
-      throw new PasskeyEnrollVerifyError(
-        "token_error",
-        "Failed to retrieve MyAccount access token."
-      );
-    }
-    const { tokenSet } = tokenSetResponse;
-    const url = new URL(
-      `/me/v1/authentication-methods/${options.authenticationMethodId}/verify`,
-      this.issuer
-    ).toString();
-    const httpOptions = this.httpOptions();
-    httpOptions.headers.set("Content-Type", "application/json");
-    httpOptions.headers.set("Authorization", `Bearer ${tokenSet.accessToken}`);
-    try {
-      const response = await this.fetch(url, {
+    const syntheticReq = new NextRequest(
+      new URL(
+        `/me/v1/authentication-methods/${options.authenticationMethodId}/verify`,
+        this.issuer
+      ),
+      {
         method: "POST",
+        headers: {
+          cookie: reqCookies.toString(),
+          "content-type": "application/json"
+        },
         body: JSON.stringify({
           auth_session: options.authSession,
           authn_response: options.authResponse
-        }),
-        ...httpOptions
-      });
-      if (!response.ok) {
-        const errorBody = await response.json().catch(() => ({
-          error: "unknown_error",
-          error_description: "Failed to verify passkey enrollment"
-        }));
+        })
+      }
+    );
+    const proxyRes = await this.#handleProxy(syntheticReq, {
+      proxyPath: "/me",
+      targetBaseUrl: `${this.issuer}me/v1`,
+      audience: `${this.issuer}me/`,
+      scope: "create:me:authentication_methods",
+      forceTokenRefresh: true
+    });
+
+    if (!proxyRes.ok) {
+      if (proxyRes.status === 401) {
         throw new PasskeyEnrollVerifyError(
-          errorBody.error || "unknown_error",
-          errorBody.error_description || "Failed to verify passkey enrollment",
-          errorBody.error ? errorBody : undefined
+          "not_authenticated",
+          (await proxyRes.text()) || "The user does not have an active session."
         );
       }
-      return (await response.json()) as PasskeyAuthenticationMethod;
-    } catch (e) {
-      if (e instanceof PasskeyEnrollVerifyError) throw e;
+      const errorBody = await proxyRes.json().catch(() => ({
+        error: "unknown_error",
+        error_description: "Failed to verify passkey enrollment"
+      }));
       throw new PasskeyEnrollVerifyError(
-        "unexpected_error",
-        "Unexpected error during passkey enrollment verification."
+        errorBody.error || "unknown_error",
+        errorBody.error_description || "Failed to verify passkey enrollment",
+        errorBody.error ? errorBody : undefined
       );
     }
+    return (await proxyRes.json()) as PasskeyAuthenticationMethod;
   }
 
   /**
@@ -5000,7 +4982,8 @@ export class AuthClient {
 
       const [error, tokenSetResponse] = await this.getTokenSet(requestSession, {
         audience: authParams.audience,
-        scope: authParams.scope
+        scope: authParams.scope,
+        ...(options.forceTokenRefresh && { refresh: true, mergeScopes: false })
       });
 
       if (error) {
@@ -5086,7 +5069,6 @@ export class AuthClient {
         return new NextResponse(e.message, { status: 401 });
       }
 
-      // Generic error handling for other errors
       return new NextResponse(
         e.cause || e.message || "An error occurred while proxying the request.",
         {
