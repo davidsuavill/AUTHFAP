@@ -272,7 +272,6 @@ describe("ServerPasskeyClient.signupChallenge()", () => {
     expect(capturedBody.user_profile.username).toBe("janedoe");
   });
 
-
   it("throws PasskeySignupChallengeError when Auth0 rejects unknown user_profile field", async () => {
     server.use(
       http.post(`https://${DEFAULT.domain}/passkey/register`, () =>
