@@ -2,8 +2,12 @@ import { cookies as getCookies } from "next/headers.js";
 import { NextRequest, NextResponse } from "next/server.js";
 
 import type {
+  PasskeyAuthenticationMethod,
   PasskeyChallengeResponse,
   PasskeyClient,
+  PasskeyEnrollmentChallengeOptions,
+  PasskeyEnrollmentChallengeResponse,
+  PasskeyEnrollVerifyOptions,
   PasskeyLoginChallengeOptions,
   PasskeySignupChallengeOptions,
   PasskeyVerifyOptions
@@ -147,5 +151,66 @@ export class ServerPasskeyClient implements PasskeyClient {
         cookiesLib as any
       );
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // enrollmentChallenge
+  // ---------------------------------------------------------------------------
+
+  /** App Router overload. */
+  async enrollmentChallenge(
+    options?: PasskeyEnrollmentChallengeOptions
+  ): Promise<PasskeyEnrollmentChallengeResponse>;
+
+  /** Pages Router / Middleware overload. */
+  async enrollmentChallenge(
+    req: NextRequest,
+    options?: PasskeyEnrollmentChallengeOptions
+  ): Promise<PasskeyEnrollmentChallengeResponse>;
+
+  async enrollmentChallenge(
+    arg1?: PasskeyEnrollmentChallengeOptions | NextRequest,
+    arg2?: PasskeyEnrollmentChallengeOptions
+  ): Promise<PasskeyEnrollmentChallengeResponse> {
+    if (arg1 instanceof NextRequest) {
+      const authClient = await this.getAuthClient(arg1);
+      return authClient.passkeyEnrollmentChallenge(arg1.cookies, arg2);
+    }
+    const authClient = await this.getAuthClient();
+    const cookiesLib = await getCookies();
+    return authClient.passkeyEnrollmentChallenge(cookiesLib as any, arg1);
+  }
+
+  // ---------------------------------------------------------------------------
+  // enrollVerify
+  // ---------------------------------------------------------------------------
+
+  /** App Router overload. */
+  async enrollVerify(
+    options: PasskeyEnrollVerifyOptions
+  ): Promise<PasskeyAuthenticationMethod>;
+
+  /** Pages Router / Middleware overload. */
+  async enrollVerify(
+    req: NextRequest,
+    options: PasskeyEnrollVerifyOptions
+  ): Promise<PasskeyAuthenticationMethod>;
+
+  async enrollVerify(
+    arg1: PasskeyEnrollVerifyOptions | NextRequest,
+    arg2?: PasskeyEnrollVerifyOptions
+  ): Promise<PasskeyAuthenticationMethod> {
+    if (arg1 instanceof NextRequest) {
+      if (!arg2) {
+        throw new TypeError(
+          "enrollVerify(req, options): Both arguments required for Pages Router"
+        );
+      }
+      const authClient = await this.getAuthClient(arg1);
+      return authClient.passkeyEnrollVerify(arg2, arg1.cookies);
+    }
+    const authClient = await this.getAuthClient();
+    const cookiesLib = await getCookies();
+    return authClient.passkeyEnrollVerify(arg1, cookiesLib as any);
   }
 }

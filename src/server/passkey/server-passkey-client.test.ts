@@ -18,6 +18,7 @@ import {
 } from "../../test/defaults.js";
 import { AuthClientProvider } from "../auth-client-provider.js";
 import { AuthClient } from "../auth-client.js";
+import { encrypt } from "../cookies.js";
 import { StatelessSessionStore } from "../session/stateless-session-store.js";
 import { TransactionStore } from "../transaction-store.js";
 import { ServerPasskeyClient } from "./server-passkey-client.js";
@@ -498,6 +499,59 @@ describe("ServerPasskeyClient.verify()", () => {
     expect(mockCookieHeaders.get("set-cookie")).toBeNull();
   });
 
+  it("sends GRANT_TYPE_PASSKEY grant type in token request", async () => {
+    let capturedBody: any = null;
+    const idToken = await makeIdToken();
+
+    server.use(
+      http.post(
+        `https://${DEFAULT.domain}/oauth/token`,
+        async ({ request }) => {
+          capturedBody = await request.json();
+          return HttpResponse.json({
+            access_token: "new-access-token",
+            token_type: "Bearer",
+            expires_in: 86400,
+            scope: "openid profile email",
+            id_token: idToken
+          });
+        }
+      )
+    );
+
+    await (
+      await makePasskeyClient()
+    ).verify({
+      authSession: DEFAULT.authSession,
+      authResponse: MOCK_AUTH_RESPONSE
+    });
+
+    expect(capturedBody).not.toBeNull();
+    expect(capturedBody!["grant_type"]).toBe(
+      "urn:okta:params:oauth:grant-type:webauthn"
+    );
+  });
+
+  it("throws PasskeyVerifyError when id_token is missing from response", async () => {
+    server.use(
+      http.post(`https://${DEFAULT.domain}/oauth/token`, () =>
+        HttpResponse.json({
+          access_token: "access-only",
+          token_type: "Bearer",
+          expires_in: 86400,
+          scope: "openid profile email"
+        })
+      )
+    );
+
+    await expect(
+      (await makePasskeyClient()).verify({
+        authSession: DEFAULT.authSession,
+        authResponse: MOCK_AUTH_RESPONSE
+      })
+    ).rejects.toThrow();
+  });
+
   it("throws TypeError when extra arguments passed (App Router guard)", async () => {
     await expect(
       ((await makePasskeyClient()).verify as any)(
@@ -639,5 +693,381 @@ describe("ServerPasskeyClient.verify()", () => {
         authResponse: MOCK_AUTH_RESPONSE
       })
     ).rejects.toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Enrollment helpers
+// ---------------------------------------------------------------------------
+
+const TEST_SECRET = "test-secret-long-enough-for-hs256-algorithm";
+
+async function makeSessionCookie(): Promise<string> {
+  const session = {
+    user: { sub: DEFAULT.sub },
+    tokenSet: {
+      accessToken: "main-access-token",
+      refreshToken: "main-refresh-token",
+      idToken: "mock-id-token",
+      scope: "openid profile email",
+      expiresAt: Math.floor(Date.now() / 1000) + 3600,
+      token_type: "Bearer" as const
+    },
+    internal: { sid: DEFAULT.sid, createdAt: Math.floor(Date.now() / 1000) }
+  };
+  const expiration = Math.floor(Date.now() / 1000) + 3600;
+  return encrypt(session, TEST_SECRET, expiration);
+}
+
+// MSW handler that returns a new MyAccount access token on /oauth/token
+const myAccountTokenHandler = http.post(
+  `https://${DEFAULT.domain}/oauth/token`,
+  () =>
+    HttpResponse.json({
+      access_token: "myaccount-access-token",
+      token_type: "Bearer",
+      expires_in: 86400,
+      scope: "create:me:authentication_methods"
+    })
+);
+
+// ---------------------------------------------------------------------------
+// enrollmentChallenge
+// ---------------------------------------------------------------------------
+
+describe("ServerPasskeyClient.enrollmentChallenge()", () => {
+  beforeEach(() => {
+    mockCookieHeaders = new Headers();
+  });
+
+  it("returns enrollment challenge on success (App Router)", async () => {
+    const sessionCookie = await makeSessionCookie();
+    mockCookieHeaders.set(
+      "set-cookie",
+      `__session=${sessionCookie}; Path=/; HttpOnly`
+    );
+
+    server.use(
+      myAccountTokenHandler,
+      http.post(`https://${DEFAULT.domain}/me/v1/authentication-methods`, () =>
+        HttpResponse.json(
+          {
+            auth_session: DEFAULT.authSession,
+            authn_params_public_key: { challenge: "enroll-challenge" }
+          },
+          {
+            headers: {
+              Location: `https://${DEFAULT.domain}/me/v1/authentication-methods/amth_abc123`
+            }
+          }
+        )
+      )
+    );
+
+    const client = await makePasskeyClient(TEST_SECRET);
+    const result = await client.enrollmentChallenge();
+
+    expect(result.authenticationMethodId).toBe("amth_abc123");
+    expect(result.authSession).toBe(DEFAULT.authSession);
+    expect(result.authnParamsPublicKey).toEqual({
+      challenge: "enroll-challenge"
+    });
+  });
+
+  it("passes connection and identity options in request body", async () => {
+    const sessionCookie = await makeSessionCookie();
+    mockCookieHeaders.set(
+      "set-cookie",
+      `__session=${sessionCookie}; Path=/; HttpOnly`
+    );
+
+    let capturedBody: any;
+    server.use(
+      myAccountTokenHandler,
+      http.post(
+        `https://${DEFAULT.domain}/me/v1/authentication-methods`,
+        async ({ request }) => {
+          capturedBody = await request.json();
+          return HttpResponse.json(
+            {
+              auth_session: DEFAULT.authSession,
+              authn_params_public_key: {}
+            },
+            {
+              headers: {
+                Location: `https://${DEFAULT.domain}/me/v1/authentication-methods/amth_opts`
+              }
+            }
+          );
+        }
+      )
+    );
+
+    const client = await makePasskeyClient(TEST_SECRET);
+    await client.enrollmentChallenge({
+      connection: "Username-Password-Authentication",
+      userIdentityId: "identity-user-id"
+    });
+
+    expect(capturedBody.connection).toBe("Username-Password-Authentication");
+    expect(capturedBody.identity_user_id).toBe("identity-user-id");
+  });
+
+  it("throws PasskeyEnrollmentChallengeError when not authenticated", async () => {
+    // No session cookie — empty mockCookieHeaders
+    const client = await makePasskeyClient(TEST_SECRET);
+
+    await expect(client.enrollmentChallenge()).rejects.toMatchObject({
+      name: "PasskeyEnrollmentChallengeError",
+      error: "not_authenticated"
+    });
+  });
+
+  it("throws PasskeyEnrollmentChallengeError on Auth0 API failure", async () => {
+    const sessionCookie = await makeSessionCookie();
+    mockCookieHeaders.set(
+      "set-cookie",
+      `__session=${sessionCookie}; Path=/; HttpOnly`
+    );
+
+    server.use(
+      myAccountTokenHandler,
+      http.post(`https://${DEFAULT.domain}/me/v1/authentication-methods`, () =>
+        HttpResponse.json(
+          {
+            error: "passkeys_not_enabled",
+            error_description: "Passkeys are not enabled."
+          },
+          { status: 400 }
+        )
+      )
+    );
+
+    const client = await makePasskeyClient(TEST_SECRET);
+    await expect(client.enrollmentChallenge()).rejects.toMatchObject({
+      name: "PasskeyEnrollmentChallengeError",
+      error: "passkeys_not_enabled"
+    });
+  });
+
+  it("throws PasskeyEnrollmentChallengeError when Location header is absent", async () => {
+    const sessionCookie = await makeSessionCookie();
+    mockCookieHeaders.set(
+      "set-cookie",
+      `__session=${sessionCookie}; Path=/; HttpOnly`
+    );
+
+    server.use(
+      myAccountTokenHandler,
+      http.post(`https://${DEFAULT.domain}/me/v1/authentication-methods`, () =>
+        // 201 but no Location header
+        HttpResponse.json(
+          { auth_session: DEFAULT.authSession, authn_params_public_key: {} },
+          { status: 201 }
+        )
+      )
+    );
+
+    const client = await makePasskeyClient(TEST_SECRET);
+    await expect(client.enrollmentChallenge()).rejects.toMatchObject({
+      name: "PasskeyEnrollmentChallengeError",
+      error: "missing_authentication_method_id"
+    });
+  });
+
+  it("returns distinct authenticationMethodId on each enrollment call", async () => {
+    const sessionCookie = await makeSessionCookie();
+    mockCookieHeaders.set(
+      "set-cookie",
+      `__session=${sessionCookie}; Path=/; HttpOnly`
+    );
+
+    let callCount = 0;
+    server.use(
+      myAccountTokenHandler,
+      http.post(
+        `https://${DEFAULT.domain}/me/v1/authentication-methods`,
+        () => {
+          callCount += 1;
+          const id = `amth_call${callCount}`;
+          return HttpResponse.json(
+            { auth_session: DEFAULT.authSession, authn_params_public_key: {} },
+            {
+              headers: {
+                Location: `https://${DEFAULT.domain}/me/v1/authentication-methods/${id}`
+              }
+            }
+          );
+        }
+      )
+    );
+
+    const client = await makePasskeyClient(TEST_SECRET);
+    const first = await client.enrollmentChallenge();
+    const second = await client.enrollmentChallenge();
+
+    expect(first.authenticationMethodId).toBe("amth_call1");
+    expect(second.authenticationMethodId).toBe("amth_call2");
+    expect(first.authenticationMethodId).not.toBe(
+      second.authenticationMethodId
+    );
+  });
+
+  it("returns enrollment challenge via Pages Router overload", async () => {
+    const { cookies } = await import("next/headers.js");
+    vi.mocked(cookies).mockClear();
+
+    const sessionCookie = await makeSessionCookie();
+
+    server.use(
+      myAccountTokenHandler,
+      http.post(`https://${DEFAULT.domain}/me/v1/authentication-methods`, () =>
+        HttpResponse.json(
+          { auth_session: DEFAULT.authSession, authn_params_public_key: {} },
+          {
+            headers: {
+              Location: `https://${DEFAULT.domain}/me/v1/authentication-methods/amth_pages`
+            }
+          }
+        )
+      )
+    );
+
+    const req = new NextRequest(
+      new URL("/api/passkey/enrollment-challenge", DEFAULT.appBaseUrl),
+      {
+        method: "POST",
+        headers: { cookie: `__session=${sessionCookie}` }
+      }
+    );
+
+    const client = await makePasskeyClient(TEST_SECRET);
+    const result = await client.enrollmentChallenge(req);
+
+    expect(result.authenticationMethodId).toBe("amth_pages");
+    expect(vi.mocked(cookies)).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// enrollVerify
+// ---------------------------------------------------------------------------
+
+describe("ServerPasskeyClient.enrollVerify()", () => {
+  const MOCK_ENROLL_VERIFY_OPTIONS = {
+    authenticationMethodId: "amth_abc123",
+    authSession: "enroll-auth-session",
+    authResponse: MOCK_AUTH_RESPONSE
+  };
+
+  const MOCK_AUTHENTICATION_METHOD = {
+    id: "amth_abc123",
+    type: "passkey",
+    created_at: "2024-01-01T00:00:00.000Z",
+    key_id: "key-id-abc"
+  };
+
+  beforeEach(() => {
+    mockCookieHeaders = new Headers();
+  });
+
+  it("returns authentication method on success (App Router)", async () => {
+    const sessionCookie = await makeSessionCookie();
+    mockCookieHeaders.set(
+      "set-cookie",
+      `__session=${sessionCookie}; Path=/; HttpOnly`
+    );
+
+    server.use(
+      myAccountTokenHandler,
+      http.post(
+        `https://${DEFAULT.domain}/me/v1/authentication-methods/amth_abc123/verify`,
+        () => HttpResponse.json(MOCK_AUTHENTICATION_METHOD)
+      )
+    );
+
+    const client = await makePasskeyClient(TEST_SECRET);
+    const result = await client.enrollVerify(MOCK_ENROLL_VERIFY_OPTIONS);
+
+    expect(result.id).toBe("amth_abc123");
+    expect(result.type).toBe("passkey");
+  });
+
+  it("throws PasskeyEnrollVerifyError when not authenticated", async () => {
+    const client = await makePasskeyClient(TEST_SECRET);
+
+    await expect(
+      client.enrollVerify(MOCK_ENROLL_VERIFY_OPTIONS)
+    ).rejects.toMatchObject({
+      name: "PasskeyEnrollVerifyError",
+      error: "not_authenticated"
+    });
+  });
+
+  it("throws PasskeyEnrollVerifyError on Auth0 API failure", async () => {
+    const sessionCookie = await makeSessionCookie();
+    mockCookieHeaders.set(
+      "set-cookie",
+      `__session=${sessionCookie}; Path=/; HttpOnly`
+    );
+
+    server.use(
+      myAccountTokenHandler,
+      http.post(
+        `https://${DEFAULT.domain}/me/v1/authentication-methods/amth_abc123/verify`,
+        () =>
+          HttpResponse.json(
+            { error: "invalid_grant", error_description: "Invalid assertion." },
+            { status: 400 }
+          )
+      )
+    );
+
+    const client = await makePasskeyClient(TEST_SECRET);
+    await expect(
+      client.enrollVerify(MOCK_ENROLL_VERIFY_OPTIONS)
+    ).rejects.toMatchObject({
+      name: "PasskeyEnrollVerifyError",
+      error: "invalid_grant"
+    });
+  });
+
+  it("returns authentication method via Pages Router overload", async () => {
+    const { cookies } = await import("next/headers.js");
+    vi.mocked(cookies).mockClear();
+
+    const sessionCookie = await makeSessionCookie();
+
+    server.use(
+      myAccountTokenHandler,
+      http.post(
+        `https://${DEFAULT.domain}/me/v1/authentication-methods/amth_abc123/verify`,
+        () => HttpResponse.json(MOCK_AUTHENTICATION_METHOD)
+      )
+    );
+
+    const req = new NextRequest(
+      new URL("/api/passkey/enroll-verify", DEFAULT.appBaseUrl),
+      {
+        method: "POST",
+        headers: { cookie: `__session=${sessionCookie}` }
+      }
+    );
+
+    const client = await makePasskeyClient(TEST_SECRET);
+    const result = await client.enrollVerify(req, MOCK_ENROLL_VERIFY_OPTIONS);
+
+    expect(result.id).toBe("amth_abc123");
+    expect(vi.mocked(cookies)).not.toHaveBeenCalled();
+  });
+
+  it("throws TypeError when options are missing for Pages Router", async () => {
+    const client = await makePasskeyClient(TEST_SECRET);
+    const req = new NextRequest(
+      new URL("/api/passkey/enroll-verify", DEFAULT.appBaseUrl),
+      { method: "POST" }
+    );
+
+    await expect((client.enrollVerify as any)(req)).rejects.toThrow(TypeError);
   });
 });

@@ -27,7 +27,9 @@ const defaultRoutes = {
   passwordlessVerify: "/auth/passwordless/verify",
   passkeySignupChallenge: "/auth/passkey/signup-challenge",
   passkeyLoginChallenge: "/auth/passkey/login-challenge",
-  passkeyVerify: "/auth/passkey/verify"
+  passkeyVerify: "/auth/passkey/verify",
+  passkeyEnrollmentChallenge: "/auth/passkey/enrollment-challenge",
+  passkeyEnrollVerify: "/auth/passkey/enroll-verify"
 };
 
 describe("APP_BASE_URL Configuration", () => {

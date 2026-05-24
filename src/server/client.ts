@@ -618,6 +618,12 @@ export class Auth0Client {
         "/auth/passkey/login-challenge",
       passkeyVerify:
         process.env.NEXT_PUBLIC_PASSKEY_VERIFY_ROUTE || "/auth/passkey/verify",
+      passkeyEnrollmentChallenge:
+        process.env.NEXT_PUBLIC_PASSKEY_ENROLLMENT_CHALLENGE_ROUTE ||
+        "/auth/passkey/enrollment-challenge",
+      passkeyEnrollVerify:
+        process.env.NEXT_PUBLIC_PASSKEY_ENROLL_VERIFY_ROUTE ||
+        "/auth/passkey/enroll-verify",
       ...options.routes
     };
 
